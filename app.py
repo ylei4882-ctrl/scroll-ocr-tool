@@ -6,6 +6,7 @@ from datetime import datetime
 import math
 import os
 from pathlib import Path
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -20,7 +21,21 @@ from help_ui import UserGuide
 
 
 APP_ID = "LocalTools.ScrollOCR.Desktop"
-APP_ICON = Path(__file__).resolve().with_name("scroll_ocr.ico")
+
+
+def resource_dir() -> Path:
+    """Return directory containing bundled read-only assets (source or PyInstaller)."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+
+
+def app_dir() -> Path:
+    """Return writable directory next to the script or frozen executable."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+APP_ICON = resource_dir() / "scroll_ocr.ico"
 
 
 def set_taskbar_identity() -> None:
@@ -235,7 +250,7 @@ class ScrollCaptureApp:
         # Output dir row
         out_frame = ttk.LabelFrame(frame, text="3. 输出目录", padding=10)
         out_frame.pack(fill=tk.X, **pad)
-        default_out = str(Path(__file__).resolve().parent / "output")
+        default_out = str(app_dir() / "output")
         self.output_dir_var = tk.StringVar(value=default_out)
         ttk.Entry(out_frame, textvariable=self.output_dir_var, width=35).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         ttk.Button(out_frame, text="浏览...", command=self._choose_output_dir).pack(side=tk.RIGHT)

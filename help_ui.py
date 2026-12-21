@@ -1,5 +1,6 @@
 """Read the same local Markdown guide used on GitHub, with section navigation."""
 from pathlib import Path
+import sys
 import tkinter as tk
 from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
@@ -20,7 +21,8 @@ class UserGuide(ttk.Frame):
                            foreground="#164c83", spacing1=10, spacing3=9)
         text.tag_configure("code", font=("Consolas", 11), background="#edf3fa", lmargin1=12)
         positions = []
-        guide = Path(__file__).resolve().parent / "docs" / "使用说明.md"
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        guide = base / "docs" / "使用说明.md"
         try:
             lines = guide.read_text(encoding="utf-8").splitlines()
         except OSError:
