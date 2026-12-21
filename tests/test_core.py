@@ -1,4 +1,4 @@
-"""Unit tests for overlap deduplication, line reconstruction, and image similarity."""
+"""Tests for visual overlap and screenshot stitching."""
 
 from pathlib import Path
 import sys
@@ -9,65 +9,7 @@ from PIL import Image, ImageDraw
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from capture import Region, compute_visual_overlap, images_similar
-from merger import find_overlap_count, merge_pages, save_results
-from ocr_engine import reconstruct_lines
 from stitcher import LongScreenshotStitcher, find_scroll_offset
-
-
-class TestMerger(unittest.TestCase):
-    def test_exact_overlap(self) -> None:
-        pages = [
-            ["line 1", "line 2", "line 3", "line 4"],
-            ["line 3", "line 4", "line 5", "line 6"],
-            ["line 5", "line 6", "line 7"],
-        ]
-        self.assertEqual(
-            merge_pages(pages),
-            ["line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7"],
-        )
-
-    def test_fuzzy_overlap(self) -> None:
-        pages = [
-            ["def foo(bar):", "    return bar + 1", "    # end of foo"],
-            ["    return bar + l", "    # end of foo", "print(foo(2))"],
-        ]
-        self.assertEqual(find_overlap_count(pages[0], pages[1]), 2)
-        self.assertEqual(
-            merge_pages(pages),
-            ["def foo(bar):", "    return bar + 1", "    # end of foo", "print(foo(2))"],
-        )
-
-    def test_no_overlap(self) -> None:
-        pages = [["alpha", "beta"], ["gamma", "delta"]]
-        self.assertEqual(merge_pages(pages), ["alpha", "beta", "gamma", "delta"])
-
-    def test_save_results(self) -> None:
-        out_dir = Path(__file__).resolve().parent / "_tmp_out"
-        try:
-            raw_path, result_path = save_results(out_dir, [["a", "b"], ["b", "c"]], ["a", "b", "c"])
-            self.assertTrue(raw_path.exists())
-            self.assertTrue(result_path.exists())
-            self.assertEqual(result_path.read_text(encoding="utf-8"), "a\nb\nc\n")
-        finally:
-            for p in (out_dir / "raw_pages.txt", out_dir / "result.txt"):
-                if p.exists():
-                    p.unlink()
-            if out_dir.exists():
-                out_dir.rmdir()
-
-
-class TestOcrLineReconstruction(unittest.TestCase):
-    def test_reconstruct_lines_orders_and_indents(self) -> None:
-        raw_items = [
-            [[[10, 10], [90, 10], [90, 26], [10, 26]], "def hello():", 0.99],
-            [[[42, 34], [122, 34], [122, 50], [42, 50]], "return 42", 0.98],
-            [[[138, 34], [190, 34], [190, 50], [138, 50]], "# ok", 0.97],
-        ]
-        lines = reconstruct_lines(raw_items)
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[0], "def hello():")
-        self.assertTrue(lines[1].startswith("    return 42"))
-        self.assertIn("# ok", lines[1])
 
 
 class TestCaptureHelpers(unittest.TestCase):

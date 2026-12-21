@@ -1,24 +1,21 @@
 """Regression tests using synthetic images only. No live desktop input."""
 
+import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app import APP_ICON, ScrollOcrApp
-from capture import CaptureConfig, CaptureResult, Region, ScrollCapturer, win_press_arrow
-from merger import merge_pages
-from ocr_engine import OcrEngine
-from stitcher import LongScreenshotStitcher
-from validate_dump import validate_file
+from app import APP_ICON
+from capture import CaptureConfig, Region, ScrollCapturer, win_press_arrow
+from stitcher import LongScreenshotStitcher, find_scroll_match
 
 
 class RegressionTests(unittest.TestCase):
@@ -28,25 +25,9 @@ class RegressionTests(unittest.TestCase):
         self.folder = Path(tmp.name)
         self.stop = threading.Event()
 
-    def make_app(self):
-        app = ScrollOcrApp.__new__(ScrollOcrApp)
-        app.stop_event = self.stop
-        app._set_status = Mock()
-        app._set_running = Mock()
-        app.root = Mock()
-        app.ocr_engine = OcrEngine()
-        return app
-
     def test_icon(self):
         with Image.open(APP_ICON) as ico:
             self.assertTrue({(16, 16), (32, 32), (48, 48), (256, 256)} <= ico.info["sizes"])
-
-    def test_keep_consecutive_net_records(self):
-        rows = [f"NET,VDD,db:0x1234abcd,(13.5 0.8125),{i}" for i in range(181, 189)]
-        self.assertEqual(merge_pages([rows[:4], rows[4:]]), rows)
-        self.assertEqual(merge_pages([rows[:5], rows[3:]]), rows)
-        self.assertEqual(merge_pages([[rows[0], "marker"], [rows[1], "marker"]]),
-                         [rows[0], "marker", rows[1], "marker"])
 
     def test_strict_height_limit_and_pixel_continuity(self):
         for limit in (250, 80, 32, 601):
@@ -66,133 +47,207 @@ class RegressionTests(unittest.TestCase):
                         data.extend(pixels[overlap:])
                 self.assertEqual(data, src.tobytes())
 
-    def test_return_to_same_frame_does_not_duplicate(self):
-        def shot(color):
-            img = Image.new("RGB", (100, 200), color)
-            return Mock(size=img.size, rgb=img.tobytes())
+    @staticmethod
+    def pages(numbered=True):
+        src = Image.new("RGB", (1600, 48*24), "black")
+        draw = ImageDraw.Draw(src)
+        for i in range(48):
+            if numbered:
+                draw.text((4, i*24+2), str(i+1), fill="white", font_size=18)
+            draw.text((70, i*24+2), "repeat."*16, fill="white", font_size=18)
+        return [src.crop((0, y, 1600, y+480)) for y in (0, 192, 384, 552)]
 
-        config = CaptureConfig(Region(0, 0, 100, 200), self.folder,
-                               interval_sec=0, max_pages=3, focus_click=False)
-        cap = ScrollCapturer(config)
-        with patch("capture.mss.mss") as screen, patch.object(cap, "_trigger_scroll"), \
-                patch.object(cap, "_scroll_back_half"):
-            screen.return_value.__enter__.return_value.grab.side_effect = [
-                shot("red"), shot("blue"), shot("red")
-            ]
+    def simulate(self, frames, pages=2, step=-3, **options):
+        w, h = frames[0].size
+        cap = ScrollCapturer(CaptureConfig(
+            Region(0, 0, w, h), self.folder, focus_click=False, max_pages=pages,
+            wheel_clicks=step, interval_sec=0, **options))
+        shots = [Mock(size=img.size, rgb=img.tobytes()) for img in frames]
+        self.enterContext(patch("capture.park_pointer"))
+        with patch("capture.mss.mss") as screen, patch("capture.win_scroll_wheel") as wheel, \
+                patch.object(self.stop, "wait", return_value=False):
+            screen.return_value.__enter__.return_value.grab.side_effect = shots
             result = cap.run(self.stop)
+        return result, [call.args[2] for call in wheel.call_args_list]
+
+    def test_number_gutter_disambiguates_repeated_text(self):
+        a, b, _, distant = self.pages()
+        y1, y2 = find_scroll_match(a, b)
+        self.assertEqual(y1-y2, 192)
+        self.assertIsNone(find_scroll_match(a, distant))
+        self.assertIsNone(find_scroll_match(*self.pages(False)[:2]))
+        stitch = LongScreenshotStitcher(self.folder)
+        stitch.add_frame(a)
+        with self.assertRaises(ValueError):
+            stitch.add_frame(distant)
+        with Image.open(stitch.finalize()[0]) as image:
+            self.assertTrue(image.tobytes() == a.tobytes())
+
+    def test_wrapped_vim_bottom_replaced_without_losing_pixels(self):
+        a, b, *_ = self.pages()
+        hidden = a.copy()
+        hidden.paste("black", (0, 408, 1600, 480))
+        for y in (408, 432, 456):
+            ImageDraw.Draw(hidden).text((2, y), "@", fill="blue", font_size=18)
+        result, _ = self.simulate([hidden]*3+[b]*3, max_long_height=520)
+        trace = json.loads((self.folder/"capture.json").read_text())
+        self.assertEqual(trace["page_top_y"]["page_0002.png"], 192)
+        self.assertEqual(trace["long_top_y"]["long_0002.png"], 440)
+        self.assertEqual(result.frames_captured, 2)
+        expected = a.tobytes()+b.crop((0, 288, 1600, 480)).tobytes()
+        with Image.open(result.paths[0]) as p, Image.open(result.paths[1]) as q:
+            self.assertTrue(p.tobytes()+q.crop((0, 80, 1600, q.height)).tobytes() == expected)
+
+    def test_partial_refresh_retried_in_place(self):
+        a, b, *_ = self.pages()
+        torn = b.copy()
+        torn.paste("white", (1410, 50, 1590, 110))
+        self.assertIsNone(find_scroll_match(a, torn))
+        result, inputs = self.simulate([a]*3 + [torn]*3 + [b]*3)
+        self.assertEqual(inputs, [-3])
+        self.assertEqual(result.frames_captured, 2)
+        with Image.open(self.folder/"screenshots"/"page_0002.png") as image:
+            self.assertTrue(image.tobytes() == b.tobytes())
+        with Image.open(result.paths[0]) as image:
+            self.assertEqual(image.height, 672)
+            self.assertTrue(image.crop((0, 192, 1600, 672)).tobytes() == b.tobytes())
+
+    def test_down_moves_cursor_before_scrolling(self):
+        a, b, *_ = self.pages()
+        first = a.copy()
+        second = a.copy()
+        first.paste("white", (1200, 100, 1212, 120))
+        second.paste("white", (1200, 340, 1212, 360))
+        with patch("capture.win_press_arrow") as arrow:
+            result, _ = self.simulate([first]*3 + [second]*3 + [b]*3, scroll_mode="down")
+        self.assertEqual(arrow.call_count, 2)
+        self.assertEqual(result.frames_captured, 2)
+
+    def test_no_second_scroll_when_still(self):
+        a = self.pages()[0]
+        result, inputs = self.simulate([a]*12)
+        self.assertEqual(inputs, [-3])
+        self.assertEqual(result.stop_reason, "eof")
+        self.assertEqual(result.frames_captured, 1)
+
+    def test_disabling_rollback_does_not_allow_unmatched_long_images(self):
+        a, _, _, distant = self.pages()
+        result, inputs = self.simulate([a]*3+[distant]*6, ensure_overlap=False)
+        self.assertEqual(inputs, [-3])
+        self.assertEqual(result.stop_reason, "unverified")
+        self.assertEqual(result.frames_captured, 1)
+
+    def test_slow_response_does_not_trigger_second_scroll(self):
+        a, b, *_ = self.pages()
+        result, inputs = self.simulate([a]*6+[b]*3)
+        self.assertEqual(inputs, [-3])
+        self.assertEqual(result.frames_captured, 2)
+
+    def test_unstable_new_area_never_saved(self):
+        a, b, *_ = self.pages()
+        partial = b.copy()
+        partial.paste("white", (1400, 380, 1490, 450))
+        result, _ = self.simulate([a]*3+[partial, b]*23)
+        self.assertEqual(result.stop_reason, "unstable")
+        self.assertEqual(result.frames_captured, 1)
+
+    def test_late_refresh_below_seam(self):
+        a, b, *_ = self.pages()
+        partial = b.copy()
+        partial.paste("white", (1400, 380, 1490, 450))
+        result, inputs = self.simulate([a]*3+[partial]*2+[b]*3)
+        self.assertEqual(inputs, [-3])
+        with Image.open(result.paths[0]) as image:
+            self.assertEqual(image.getpixel((1450, 600)), (0, 0, 0))
+
+    def test_failed_alignment_stops_without_appending(self):
+        a, _, _, distant = self.pages()
+        result, inputs = self.simulate([a]*3+[distant]*18, step=-3)
+        self.assertEqual(inputs, [-3, 1, 1])
+        self.assertEqual(result.stop_reason, "unverified")
+        self.assertEqual(result.frames_captured, 1)
+        self.assertTrue((self.folder/"review"/"rejected.png").is_file())
+        with Image.open(result.paths[0]) as image:
+            self.assertTrue(image.tobytes() == a.tobytes())
+
+    def test_rollback_keeps_reduced_step(self):
+        a, b, c, distant = self.pages()
+        result, inputs = self.simulate([a]*3+[distant]*6+[b]*3+[c]*3,
+                                       pages=3, step=-6, keep_raw_pages=False)
+        self.assertEqual(inputs, [-6, 3, -3])
+        self.assertEqual(result.frames_captured, 3)
+        self.assertFalse((self.folder/"screenshots").exists())
+
+    def test_return_to_same_frame_does_not_duplicate(self):
+        a, _, _, distant = self.pages()
+        result, inputs = self.simulate([a]*3+[distant]*6+[a]*18)
+        self.assertEqual(inputs, [-3, 1, -1])
         self.assertEqual(result.stop_reason, "no_progress")
         self.assertEqual(result.frames_captured, 1)
+
+    def test_small_step_recovers_after_return_to_previous_screen(self):
+        a, b, _, distant = self.pages()
+        result, inputs = self.simulate([a]*3+[distant]*6+[a]*9+[b]*3)
+        self.assertEqual(inputs, [-3, 1, -1])
+        self.assertEqual(result.frames_captured, 2)
+        self.assertEqual(result.stop_reason, "max_pages")
+
+    def test_unstable_page_eventually_settles(self):
+        a, b, *_ = self.pages()
+        result, inputs = self.simulate([a]*3+[a, b]*8+[b]*3)
+        self.assertEqual(inputs, [-3])
+        self.assertEqual(result.frames_captured, 2)
+
+    def test_adjacent_numbered_pages_and_gap(self):
+        from line_numbers import NumberReader
+        a = self.pages()[0]
+        def numbered(first):
+            page = a.copy()
+            page.paste("black", (0, 0, 68, 480))
+            for i in range(20):
+                ImageDraw.Draw(page).text((4, 24*i+2), str(first+i), fill="white", font_size=18)
+            return page
+
+        reader = NumberReader()
+        self.assertEqual(reader.read(a).last, 20)
+        self.assertEqual(reader.pitch, 24)
+        self.assertIsNone(find_scroll_match(a, numbered(22), reader=reader))
+        broken = numbered(11)
+        broken.paste(numbered(12).crop((0, 240, 1600, 480)), (0, 240))
+        self.assertIsNone(find_scroll_match(a, broken, reader=reader))
+        b = numbered(21)
+        self.assertEqual(find_scroll_match(a, b, reader=reader), (480, 0))
+        result, inputs = self.simulate([a]*3+[b]*3)
+        self.assertEqual(inputs, [-3])
+        self.assertEqual(result.frames_captured, 2)
         with Image.open(result.paths[0]) as image:
-            self.assertEqual(image.height, 200)
+            self.assertTrue(image.tobytes() == a.tobytes()+b.tobytes())
+        trace = json.loads((self.folder/"capture.json").read_text())
+        self.assertEqual(trace["line_ranges"]["page_0002.png"], [21, 40])
+        # Two matching number shapes suffice even without seeing the first 10 rows.
+        match = find_scroll_match(numbered(101), numbered(119))
+        self.assertEqual(match[0]-match[1], 432)
+
+    def test_activation_without_click_and_mouse_parking(self):
+        from capture import win_activate, win_scroll_wheel
+        region = Region(10, 10, 800, 600)
+        with patch("capture.ctypes.windll") as win, patch("capture._send_input") as send:
+            user = win.user32
+            user.GetAncestor.return_value = 33
+            user.GetForegroundWindow.side_effect = [44, 33]
+            self.assertTrue(win_activate(region))
+            user.SetForegroundWindow.assert_called_once_with(33)
+            send.assert_not_called()
+            user.SetCursorPos.assert_not_called()
+            win_scroll_wheel(*region.wheel_point, -1, self.stop, region)
+            self.assertNotEqual(user.SetCursorPos.call_args_list[0].args, region.center)
+            self.assertGreaterEqual(user.SetCursorPos.call_args.args[0], region.left+region.width)
+            send.assert_called_once()
 
     def test_stop_interrupts_multi_key_input(self):
         with patch("capture._send_extended_key", side_effect=lambda vk: self.stop.set()) as key:
             win_press_arrow("down", 200, self.stop)
         key.assert_called_once()
-
-    def test_cancel_does_not_replace_existing_results(self):
-        app = self.make_app()
-        former = [self.folder / name for name in ("result.txt", "raw_pages.txt")]
-        for file in former:
-            file.write_bytes(b"old data")
-        self.stop.set()
-        app._run_ocr_pipeline(self.folder, [self.folder / "not_read.png"])
-        self.assertIn("已停止", app._set_status.call_args.args[0])
-        self.stop.clear()
-        app._finish_ocr(self.folder, [[]], "")
-        for file in former:
-            self.assertEqual(file.read_bytes(), b"old data")
-
-    def test_stop_after_capture_skips_ocr(self):
-        app = self.make_app()
-        app._run_ocr_pipeline = Mock()
-        with patch.object(self.stop, "wait", return_value=False), patch("app.ScrollCapturer") as cap:
-            cap.return_value.run.return_value = CaptureResult([self.folder / "a.png"], "user_stopped")
-            app._run_capture_and_ocr(CaptureConfig(Region(0, 0, 100, 200), self.folder))
-        app._run_ocr_pipeline.assert_not_called()
-        self.assertTrue(self.stop.is_set())
-        self.assertFalse((self.folder / "result.txt").exists())
-
-    def test_tiled_ocr_boundary(self):
-        path = self.folder / "tall.png"
-        image = Image.new("RGB", (64, 4000))
-        image.putdata([(0, i // 256, i % 256) for i in range(4000) for _ in range(64)])
-        image.save(path)
-        positions = [20, 140, 1860, 1900, 1940, 3690, 3750, 3970]
-
-        def detect(tile):
-            self.assertLessEqual(tile.height, 2000)
-            _, high, low = tile.getpixel((0, 0))
-            top = high * 256 + low
-            return [([[1, y-top-6], [41, y-top+6]], str(y), 1.0)
-                    for y in positions if top <= y < top + tile.height], None
-
-        ocr = OcrEngine()
-        ocr._local.engine = detect
-        self.assertEqual(ocr.recognize_image(path, 100), [str(y) for y in positions[1:]])
-
-    def test_capture_to_text_in_both_modes(self):
-        def make_shot(color):
-            image = Image.new("RGB", (100, 200), color)
-            return Mock(size=image.size, rgb=image.tobytes())
-
-        for stitch in (True, False):
-            with self.subTest(stitch=stitch):
-                app = self.make_app()
-                out = self.folder / str(stitch)
-                cfg = CaptureConfig(Region(0, 0, 100, 200), out, stitch_long=stitch,
-                                    interval_sec=0, max_pages=2, focus_click=False, ensure_overlap=False)
-                def recognize(path, *args, **kwargs):
-                    with Image.open(path) as im:
-                        return [str(im.getpixel((0, y))[0]) for y in range(0, im.height, 200)]
-
-                app.ocr_engine.recognize_image = recognize
-                with patch("capture.mss.mss") as screen, patch.object(ScrollCapturer, "_trigger_scroll"), \
-                        patch.object(self.stop, "wait", return_value=False):
-                    screen.return_value.__enter__.return_value.grab.side_effect = [
-                        make_shot("red"), make_shot("blue")
-                    ]
-                    app._run_capture_and_ocr(cfg)
-                self.assertEqual((out / "result.txt").read_text(encoding="utf8"), "255\n0\n")
-                self.assertTrue((out / "raw_pages.txt").exists())
-                self.assertEqual(app.last_result_file, out / "result.txt")
-
-    def test_mid_ocr_stop_prevents_overwrite(self):
-        app = self.make_app()
-        result = self.folder / "result.txt"
-        result.write_bytes(b"previous")
-        def cancel(*args, **kwargs):
-            self.stop.set()
-            return ["partial"]
-
-        app.ocr_engine.recognize_image = cancel
-        app._run_ocr_pipeline(self.folder, [self.folder / "first.png", self.folder / "second.png"])
-        self.assertEqual(result.read_bytes(), b"previous")
-        self.assertFalse((self.folder / "raw_pages.txt").exists())
-
-    def test_choose_custom_folder_writes_inside_it(self):
-        app = self.make_app()
-        (self.folder / "page.png").touch()
-        with patch("app.filedialog.askdirectory", return_value=str(self.folder)), \
-                patch("app.threading.Thread") as thread:
-            app._reocr_folder()
-        self.assertEqual(thread.call_args.kwargs["args"][0], self.folder)
-
-    def test_validate_cli(self):
-        path = self.folder / "test.txt"
-        data = b"\xef\xbb\xbfNET,VDD,1\r\nNET,VDD,2\r\n"
-        path.write_bytes(data)
-        self.assertEqual(validate_file(path), [])
-        for args, expected in [([], 2), ([path], 0), ([path, "--expected-bytes", str(len(data))], 0),
-                               ([path, "--expected-bytes", "12"], 1), ([self.folder / "missing"], 2)]:
-            run = subprocess.run([sys.executable, "-B", ROOT / "validate_dump.py", *args],
-                                 capture_output=True)
-            self.assertEqual(run.returncode, expected, run.stderr)
-            self.assertNotIn(b"Traceback", run.stderr)
-        path.write_bytes(b"")
-        self.assertEqual(validate_file(path)[0][1], "EMPTY_FILE")
-        path.write_bytes(b"NET,A,1\nNET,A,3\n")
-        self.assertEqual(validate_file(path)[0][1], "NET_SEQ_GAP")
 
 
 if __name__ == "__main__":

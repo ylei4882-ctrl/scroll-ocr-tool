@@ -8,7 +8,7 @@ if not exist ".venv\Scripts\python.exe" goto failed
 :install
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto failed
-".venv\Scripts\python.exe" -c "import tkinter, cv2, mss, numpy, PIL, pynput, rapidocr_onnxruntime"
+".venv\Scripts\python.exe" -c "import tkinter, cv2, mss, numpy, PIL, pynput"
 if errorlevel 1 goto failed
 exit /b 0
 :failed
